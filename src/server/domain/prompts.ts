@@ -115,6 +115,13 @@ export function pdfPrompt(readMode: ReadMode, selection: PdfSelection): Prompt {
   }
 }
 
+/**
+ * Version of {@link videoContentPrompt}. Cached analyses are stored under it,
+ * so bump it whenever the prompt or the shape of its answer changes: the old
+ * analyses then stop matching and every video is analysed again.
+ */
+export const VIDEO_PROMPT_VERSION = 1;
+
 /** asks the model to write notes from the video it is shown. */
 export function videoContentPrompt(): Prompt {
   return {
