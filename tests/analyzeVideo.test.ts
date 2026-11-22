@@ -1,6 +1,8 @@
 // checks what the video use case sends to the model and what it returns
 import { AnalyzeVideoUseCase } from '../src/server/application/usecases/analyzeVideo';
 import type { AnalysisRequest, ContentAnalyzer } from '../src/server/application/ports/contentAnalyzer';
+import type { Logger } from '../src/server/application/ports/logger';
+import type { VideoAnalysisCache } from '../src/server/application/ports/videoAnalysisCache';
 import type { VideoTitleFetcher } from '../src/server/application/ports/videoTitleFetcher';
 import { ContentUnavailableError, UpstreamError, ValidationError } from '../src/shared/domain/errors';
 
@@ -38,6 +40,15 @@ function fakeTitles(title: string | null) {
   return { fetcher, asked };
 }
 
+// a cache that never has anything, so every call here really asks the model
+const noCache: VideoAnalysisCache = {
+  get: async () => null,
+  put: async () => {},
+};
+
+// a logger that keeps quiet; the cache tests check what gets logged
+const quietLogger: Logger = { debug() {}, info() {}, warn() {}, error() {} };
+
 // runs the call and gives back the error it threw, or null
 async function getError(call: () => Promise<unknown>): Promise<unknown> {
   try {
@@ -51,7 +62,7 @@ async function getError(call: () => Promise<unknown>): Promise<unknown> {
 // a short youtu.be link with a time in it
 const good = fakeAnalyzer(reply);
 const titles = fakeTitles('Async Rust Without the Pain');
-const result = await new AnalyzeVideoUseCase(good.analyzer, titles.fetcher).execute({ url: 'https://youtu.be/o4I_hOz_MLw?t=30' });
+const result = await new AnalyzeVideoUseCase(good.analyzer, titles.fetcher, noCache, quietLogger).execute({ url: 'https://youtu.be/o4I_hOz_MLw?t=30' });
 check(good.requests.length === 1, 'the model is asked once');
 check(good.requests[0].videoUrl === link, 'the video is sent as the normal youtube link');
 check(good.requests[0].useWebSearch !== true, 'web search is not used');
@@ -62,24 +73,24 @@ check(titles.asked[0] === link, 'the title is asked for the normal youtube link'
 check(result.sources.length === 0, 'there are no web sources');
 
 // when youtube gives no title the notes still come back
-const noTitle = await new AnalyzeVideoUseCase(fakeAnalyzer(reply).analyzer, fakeTitles(null).fetcher).execute({ url: link });
+const noTitle = await new AnalyzeVideoUseCase(fakeAnalyzer(reply).analyzer, fakeTitles(null).fetcher, noCache, quietLogger).execute({ url: link });
 check(noTitle.videoSource.title === 'Unknown Video', 'without a title the notes are still returned');
 
 // a link that is not youtube must not reach the model
 const other = fakeAnalyzer(reply);
-const notYoutube = await getError(() => new AnalyzeVideoUseCase(other.analyzer, titles.fetcher).execute({ url: 'https://example.com/video' }));
+const notYoutube = await getError(() => new AnalyzeVideoUseCase(other.analyzer, titles.fetcher, noCache, quietLogger).execute({ url: 'https://example.com/video' }));
 check(notYoutube instanceof ValidationError, 'a link that is not youtube is a validation error');
 check(other.requests.length === 0, 'and the model is not asked');
 
-const empty = await getError(() => new AnalyzeVideoUseCase(other.analyzer, titles.fetcher).execute({ url: '  ' }));
+const empty = await getError(() => new AnalyzeVideoUseCase(other.analyzer, titles.fetcher, noCache, quietLogger).execute({ url: '  ' }));
 check(empty instanceof ValidationError, 'an empty url is a validation error');
 
 // replies with nothing useful
-const blank = await getError(() => new AnalyzeVideoUseCase(fakeAnalyzer('  ').analyzer, titles.fetcher).execute({ url: link }));
+const blank = await getError(() => new AnalyzeVideoUseCase(fakeAnalyzer('  ').analyzer, titles.fetcher, noCache, quietLogger).execute({ url: link }));
 check(blank instanceof ContentUnavailableError, 'an empty reply is content unavailable');
 
 const refused = await getError(() =>
-  new AnalyzeVideoUseCase(fakeAnalyzer('ERROR: Unable to analyze content.').analyzer, titles.fetcher).execute({ url: link }),
+  new AnalyzeVideoUseCase(fakeAnalyzer('ERROR: Unable to analyze content.').analyzer, titles.fetcher, noCache, quietLogger).execute({ url: link }),
 );
 check(refused instanceof ContentUnavailableError, 'a refusal is content unavailable');
 
@@ -89,7 +100,7 @@ const forbidden: ContentAnalyzer = {
     throw new UpstreamError('The caller does not have permission', 403);
   },
 };
-const noAccess = await getError(() => new AnalyzeVideoUseCase(forbidden, titles.fetcher).execute({ url: link }));
+const noAccess = await getError(() => new AnalyzeVideoUseCase(forbidden, titles.fetcher, noCache, quietLogger).execute({ url: link }));
 check(noAccess instanceof ContentUnavailableError, 'a 403 from gemini is content unavailable');
 check(noAccess instanceof Error && noAccess.message.startsWith('This video cannot be analyzed'), 'the message says the video cannot be analyzed');
 
@@ -99,7 +110,7 @@ const broken: ContentAnalyzer = {
     throw new UpstreamError('server error', 500);
   },
 };
-const serverError = await getError(() => new AnalyzeVideoUseCase(broken, titles.fetcher).execute({ url: link }));
+const serverError = await getError(() => new AnalyzeVideoUseCase(broken, titles.fetcher, noCache, quietLogger).execute({ url: link }));
 check(serverError instanceof UpstreamError, 'other upstream errors are not changed');
 
 console.log(failures.length === 0 ? '\nDONE all passed' : `\nDONE ${failures.length} failed`);

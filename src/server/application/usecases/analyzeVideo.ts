@@ -1,13 +1,18 @@
 import { ContentUnavailableError, UpstreamError, ValidationError } from '../../../shared/domain/errors';
 import type { VideoAnalysis } from '../../domain/contentDocument';
-import { isRefusal, videoContentPrompt } from '../../domain/prompts';
+import { isRefusal, VIDEO_PROMPT_VERSION, videoContentPrompt } from '../../domain/prompts';
 import { parseVideoAnalysis } from '../../domain/videoAnalysisParser';
-import { normalizeYoutubeUrl } from '../../domain/youtubeUrl';
+import { extractYoutubeVideoId, normalizeYoutubeUrl } from '../../domain/youtubeUrl';
 import type { ContentAnalyzer } from '../ports/contentAnalyzer';
+import type { Logger } from '../ports/logger';
+import type { VideoAnalysisCache } from '../ports/videoAnalysisCache';
 import type { VideoTitleFetcher } from '../ports/videoTitleFetcher';
 
 const UNAVAILABLE_MESSAGE =
   'This video cannot be analyzed. Only public YouTube videos can be analyzed, not private, unlisted or removed ones.';
+
+/** Saved when the analyzer doesn't say which model answered. */
+const UNKNOWN_MODEL = 'unknown';
 
 export interface AnalyzeVideoCommand {
   url: string;
@@ -16,11 +21,16 @@ export interface AnalyzeVideoCommand {
 /**
  * write notes from a youtube video.
  * the model gets the video itself, not what the web says about it.
+ *
+ * A video that was already analysed with the current prompt is served from the
+ * cache instead, so it costs neither time nor video quota again.
  */
 export class AnalyzeVideoUseCase {
   constructor(
     private readonly analyzer: ContentAnalyzer,
     private readonly titleFetcher: VideoTitleFetcher,
+    private readonly cache: VideoAnalysisCache,
+    private readonly logger: Logger,
   ) {}
 
   async execute({ url }: AnalyzeVideoCommand): Promise<VideoAnalysis> {
@@ -28,10 +38,24 @@ export class AnalyzeVideoUseCase {
 
     // throws a validation error when the link is not a youtube video
     const videoUrl = normalizeYoutubeUrl(url);
+    const videoId = extractYoutubeVideoId(videoUrl);
 
+    const cached = await this.readCache(videoId);
+    if (cached !== null) {
+      return cached;
+    }
+
+    const fresh = await this.analyze(videoUrl);
+    await this.writeCache(videoId, fresh.analysis, fresh.model);
+    return fresh.analysis;
+  }
+
+  /** Asks the model about the video, and turns its reply into an analysis. */
+  private async analyze(videoUrl: string): Promise<{ analysis: VideoAnalysis; model: string }> {
     let text: string;
+    let model: string | undefined;
     try {
-      ({ text } = await this.analyzer.analyze({
+      ({ text, model } = await this.analyzer.analyze({
         prompt: videoContentPrompt(),
         videoUrl,
       }));
@@ -55,6 +79,49 @@ export class AnalyzeVideoUseCase {
       videoSource.title = title;
     }
 
-    return { text: analysis, sources: [], videoSource };
+    return {
+      analysis: { text: analysis, sources: [], videoSource },
+      model: model ?? UNKNOWN_MODEL,
+    };
+  }
+
+  /**
+   * The cached analysis, or null when there is none.
+   * Storage can be unavailable while the rest of the app works, so a broken
+   * cache counts as a miss rather than failing the request.
+   */
+  private async readCache(videoId: string): Promise<VideoAnalysis | null> {
+    try {
+      const cached = await this.cache.get(videoId, VIDEO_PROMPT_VERSION);
+      if (cached === null) {
+        return null;
+      }
+      this.logger.info('Video analysis served from cache', { videoId, analyzedAt: cached.createdAt });
+      return cached.analysis;
+    } catch (error) {
+      this.logger.warn('Video cache unavailable; analysing again', {
+        videoId,
+        reason: (error as Error).message,
+      });
+      return null;
+    }
+  }
+
+  /** Saves a fresh analysis. Failing to save only loses the cache, not the answer. */
+  private async writeCache(videoId: string, analysis: VideoAnalysis, model: string): Promise<void> {
+    try {
+      await this.cache.put({
+        videoId,
+        promptVersion: VIDEO_PROMPT_VERSION,
+        model,
+        durationSeconds: null,
+        analysis,
+      });
+    } catch (error) {
+      this.logger.warn('Could not save video analysis to cache', {
+        videoId,
+        reason: (error as Error).message,
+      });
+    }
   }
 }
