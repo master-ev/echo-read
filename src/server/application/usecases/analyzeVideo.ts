@@ -16,6 +16,8 @@ const UNKNOWN_MODEL = 'unknown';
 
 export interface AnalyzeVideoCommand {
   url: string;
+  /** Skip the cache and analyse again. */
+  refresh?: boolean;
 }
 
 /**
@@ -33,16 +35,18 @@ export class AnalyzeVideoUseCase {
     private readonly logger: Logger,
   ) {}
 
-  async execute({ url }: AnalyzeVideoCommand): Promise<VideoAnalysis> {
+  async execute({ url, refresh = false }: AnalyzeVideoCommand): Promise<VideoAnalysis> {
     if (!url?.trim()) throw new ValidationError('URL is required');
 
     // throws a validation error when the link is not a youtube video
     const videoUrl = normalizeYoutubeUrl(url);
     const videoId = extractYoutubeVideoId(videoUrl);
 
-    const cached = await this.readCache(videoId);
-    if (cached !== null) {
-      return cached;
+    if (!refresh) {
+      const cached = await this.readCache(videoId);
+      if (cached !== null) {
+        return cached;
+      }
     }
 
     const fresh = await this.analyze(videoUrl);
